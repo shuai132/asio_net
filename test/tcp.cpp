@@ -11,7 +11,41 @@ using namespace asio_net;
 
 const uint16_t PORT = 6666;
 
+static void test_send_queue_at_capacity() {
+  asio::io_context context;
+  using asio::ip::tcp;
+  tcp::acceptor acceptor(context, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket sender_socket(context);
+  sender_socket.connect(acceptor.local_endpoint());
+  auto receiver = acceptor.accept();
+
+  tcp_config config;
+  config.max_send_buffer_size = 10;
+  tcp_session sender(std::move(sender_socket), config);
+  asio::post(context, [&] {
+    ASSERT(sender.send("abcd"));
+    ASSERT(sender.send("efghij"));
+  });
+
+  asio::steady_timer deadline(context, std::chrono::seconds(2));
+  deadline.async_wait([](const asio::error_code& ec) {
+    if (!ec) {
+      std::fprintf(stderr, "Timed out waiting for queued TCP data\n");
+      std::exit(EXIT_FAILURE);
+    }
+  });
+  std::string received(10, '\0');
+  asio::async_read(receiver, asio::buffer(&received[0], received.size()), [&](const asio::error_code& ec, std::size_t) {
+    ASSERT(!ec);
+    ASSERT(received == "abcdefghij");
+    deadline.cancel();
+  });
+  context.run();
+}
+
 int main(int argc, char** argv) {
+  test_send_queue_at_capacity();
+
   uint32_t test_count_max = 10000;
   uint32_t test_count_expect = 0;
   if (argc >= 2) {

@@ -55,7 +55,7 @@ if (ASIO_NET_BUILD_TEST)
     endif ()
 
     add_definitions(-DASIO_NO_DEPRECATED)
-    include_directories($ENV{ASIO_PATH})
+    include_directories(SYSTEM $ENV{ASIO_PATH})
     link_libraries(${PROJECT_NAME})
     if (NOT MSVC)
         link_libraries(pthread)

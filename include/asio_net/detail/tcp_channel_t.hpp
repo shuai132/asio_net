@@ -175,8 +175,8 @@ class tcp_channel_t : private noncopyable {
       return false;
     }
 
-    // block wait send_buffer idle
-    while (msg.size() + send_buffer_now_ > config_.max_send_buffer_size) {
+    // Queued messages already count toward send_buffer_now_.
+    while (!from_queue && msg.size() + send_buffer_now_ > config_.max_send_buffer_size) {
       if (!is_open()) {
         ASIO_NET_LOGE("write: socket closed");
         return false;
