@@ -23,6 +23,7 @@ static void test_send_queue_at_capacity() {
   config.max_send_buffer_size = 10;
   tcp_session sender(std::move(sender_socket), config);
   asio::post(context, [&] {
+    ASSERT(sender.send(""));
     ASSERT(sender.send("abcd"));
     ASSERT(sender.send("efghij"));
   });
@@ -39,6 +40,14 @@ static void test_send_queue_at_capacity() {
     ASSERT(!ec);
     ASSERT(received == "abcdefghij");
     deadline.cancel();
+  });
+  context.run();
+
+  context.restart();
+  asio::post(context, [&] {
+    ASSERT(sender.send("123456"));
+    context.stop();
+    ASSERT(!sender.send("789012"));
   });
   context.run();
 }
@@ -98,6 +107,8 @@ int main(int argc, char** argv) {
 
   client.on_open = [&] {
     LOG("client on_open:");
+    ASSERT(client.is_open);
+    ASSERT(!client.send(""));
     ASSERT(client.is_open);
     for (uint32_t i = 0; i < test_count_max; ++i) {
       ASSERT(client.send(std::to_string(i)));

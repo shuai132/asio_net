@@ -78,10 +78,79 @@ void check_destroy_client(bool auto_pack, bool partial_frame) {
   ASSERT(context.stopped());
 }
 
+void check_destroy_client_in_on_data(bool auto_pack) {
+  asio::io_context context;
+  asio::ip::tcp::acceptor acceptor(context, {asio::ip::address_v4::loopback(), 0});
+  asio::ip::tcp::socket peer(context);
+  bool accepted = false;
+  acceptor.async_accept(peer, [&](const std::error_code& ec) {
+    ASSERT(!ec);
+    accepted = true;
+    const std::string payload = "hello";
+    if (auto_pack) {
+      const uint32_t len = static_cast<uint32_t>(payload.size());
+      asio::write(peer, asio::buffer(&len, sizeof(len)));
+    }
+    asio::write(peer, asio::buffer(payload));
+  });
+  asio_net::tcp_config config;
+  config.auto_pack = auto_pack;
+  auto client = std::make_unique<asio_net::tcp_client>(context, config);
+  std::string got;
+  client->on_data = [&](std::string data) {
+    got = std::move(data);
+    client.reset();
+  };
+  client->open("127.0.0.1", acceptor.local_endpoint().port());
+  context.run_for(std::chrono::seconds(5));
+  ASSERT(accepted);
+  ASSERT(!client);
+  ASSERT(got == "hello");
+}
+
+void check_session_outlives_server() {
+  asio::io_context context;
+  asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
+  const auto port = probe.local_endpoint().port();
+  probe.close();
+  asio_net::tcp_config config;
+  config.auto_pack = true;
+  auto server = std::make_unique<asio_net::tcp_server>(context, port, config);
+  std::weak_ptr<asio_net::tcp_session> live_session;
+  server->on_session = [&](std::weak_ptr<asio_net::tcp_session> ws) {
+    live_session = ws;
+    auto session = ws.lock();
+    ASSERT(session);
+    session->on_data = [ws](std::string data) {
+      auto s = ws.lock();
+      ASSERT(s);
+      ASSERT(s->send(std::move(data)));
+    };
+    server.reset();
+  };
+  server->start();
+
+  asio_net::tcp_client client(context, config);
+  std::string echoed;
+  client.on_open = [&] { ASSERT(client.send("ping")); };
+  client.on_data = [&](std::string data) {
+    echoed = std::move(data);
+    client.close();
+  };
+  client.open("127.0.0.1", port);
+  context.run_for(std::chrono::seconds(5));
+  ASSERT(!server);
+  ASSERT(echoed == "ping");
+  ASSERT(live_session.expired());
+}
+
 int main() {
   check_destroy_client(false, false);
   check_destroy_client(true, false);
   check_destroy_client(true, true);
+  check_destroy_client_in_on_data(false);
+  check_destroy_client_in_on_data(true);
+  check_session_outlives_server();
   {
     asio::io_context context;
     auto client = std::make_unique<asio_net::tcp_client>(context);

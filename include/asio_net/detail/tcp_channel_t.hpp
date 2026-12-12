@@ -7,6 +7,7 @@
 
 #include "../config.hpp"
 #include "asio.hpp"
+#include "callback.hpp"
 #include "log.h"
 #include "message.hpp"
 #include "noncopyable.hpp"
@@ -18,7 +19,8 @@ namespace detail {
 template <socket_type T>
 class tcp_channel_t : private noncopyable {
  public:
-  tcp_channel_t(typename socket_impl<T>::socket& socket, const tcp_config& config) : socket_(socket), config_(config) {
+  tcp_channel_t(typename socket_impl<T>::socket& socket, tcp_config config) : socket_(socket), config_(config) {
+    config_.init();
     ASIO_NET_LOGD("tcp_channel: %p", this);
   }
 
@@ -54,7 +56,7 @@ class tcp_channel_t : private noncopyable {
    * 2. will block wait if send buffer > max_send_buffer_size
    * 3. not threadsafe, only can be used on io_context thread
    *
-   * @param msg can be string or binary
+   * @param msg string or binary data. Empty messages are rejected in auto_pack mode.
    * @return true when accepted for sending; delivery is asynchronous
    */
   bool send(std::string msg) {
@@ -99,7 +101,7 @@ class tcp_channel_t : private noncopyable {
     const auto buffer = asio::buffer(&read_msg->length, sizeof(read_msg->length));
     asio::async_read(
         socket_, buffer,
-        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->is_alive_)](
+        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
             const std::error_code& ec, std::size_t size) mutable {
           if (alive.expired()) return;
 
@@ -126,7 +128,7 @@ class tcp_channel_t : private noncopyable {
     const auto buffer = asio::buffer(read_msg->body);
     asio::async_read(
         socket_, buffer,
-        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->is_alive_)](
+        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
             const std::error_code& ec, std::size_t size) mutable {
           if (alive.expired()) return;
 
@@ -141,19 +143,21 @@ class tcp_channel_t : private noncopyable {
 
           auto msg = std::move(read_msg->body);
           read_msg->clear();
-          if (on_data) on_data(std::move(msg));
-          do_read_header(std::move(self), std::move(read_msg));
+          auto callback = detail::hold_callback(on_data);
+          if (callback) callback(std::move(msg));
+          if (!alive.expired()) do_read_header(std::move(self), std::move(read_msg));
         });
   }
 
   void do_read_data(std::shared_ptr<tcp_channel_t> self, std::shared_ptr<detail::message> read_msg) {
     const auto buffer = asio::buffer(read_msg->body);
-    socket_.async_read_some(buffer, [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->is_alive_)](
+    socket_.async_read_some(buffer, [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
                                        const std::error_code& ec, std::size_t length) mutable {
       if (alive.expired()) return;
       if (!ec) {
-        if (on_data) on_data(std::string(read_msg->body.data(), length));
-        do_read_data(std::move(self), std::move(read_msg));
+        auto callback = detail::hold_callback(on_data);
+        if (callback) callback(std::string(read_msg->body.data(), length));
+        if (!alive.expired()) do_read_data(std::move(self), std::move(read_msg));
       } else {
         do_close();
       }
@@ -162,6 +166,7 @@ class tcp_channel_t : private noncopyable {
 
   bool do_write(std::string msg, bool from_queue) {
     if (!is_open()) return false;
+    if (msg.empty()) return !config_.auto_pack;
 
     if (config_.auto_pack && msg.size() > config_.max_body_size) {
       ASIO_NET_LOGE("write: body size=%zu > max_body_size=%u", msg.size(), config_.max_body_size);
@@ -175,17 +180,12 @@ class tcp_channel_t : private noncopyable {
       return false;
     }
 
+    auto alive = std::weak_ptr<void>(io_alive_);
+    auto& context = static_cast<asio::io_context&>(socket_.get_executor().context());
     // Queued messages already count toward send_buffer_now_.
-    while (!from_queue && msg.size() + send_buffer_now_ > config_.max_send_buffer_size) {
-      if (!is_open()) {
-        ASIO_NET_LOGE("write: socket closed");
-        return false;
-      }
-      ASIO_NET_LOGV("block wait send_buffer idle");
-      static_cast<asio::io_context*>(&socket_.get_executor().context())->run_one();
+    while (!from_queue && send_buffer_now_ > config_.max_send_buffer_size - msg.size()) {
+      if (context.stopped() || !context.run_one() || alive.expired() || !is_open()) return false;
     }
-
-    if (!is_open()) return false;
 
     // queue for asio::async_write
     if (!from_queue && send_buffer_now_ != 0) {
@@ -207,8 +207,7 @@ class tcp_channel_t : private noncopyable {
       buffer[0] = asio::buffer(keeper->body);
     }
     asio::async_write(
-        socket_, buffer,
-        [this, keeper = std::move(keeper), alive = std::weak_ptr<void>(this->is_alive_)](const std::error_code& ec, std::size_t /*length*/) {
+        socket_, buffer, [this, keeper = std::move(keeper), alive](const std::error_code& ec, std::size_t /*length*/) {
           if (alive.expired()) return;
           if (send_buffer_now_ >= keeper->body.size()) {
             send_buffer_now_ -= keeper->body.size();
@@ -232,6 +231,7 @@ class tcp_channel_t : private noncopyable {
   }
 
   void do_close() {
+    io_alive_ = std::make_shared<uint8_t>();
     reset_data();
 
     if (!is_open()) return;
@@ -240,7 +240,8 @@ class tcp_channel_t : private noncopyable {
     if (ec) {
       ASIO_NET_LOGE("do_close: %s", ec.message().c_str());
     }
-    if (on_close) on_close();
+    auto callback = detail::hold_callback(on_close);
+    if (callback) callback();
   }
 
   void reset_data() {
@@ -258,7 +259,8 @@ class tcp_channel_t : private noncopyable {
 
  private:
   typename socket_impl<T>::socket& socket_;
-  const tcp_config& config_;
+  tcp_config config_;
+  std::shared_ptr<void> io_alive_ = std::make_shared<uint8_t>();
   size_t send_buffer_now_ = 0;
   std::deque<std::string> write_msg_queue_;
 };
