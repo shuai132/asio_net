@@ -144,6 +144,65 @@ void check_session_outlives_server() {
   ASSERT(live_session.expired());
 }
 
+#ifdef ASIO_NET_ENABLE_SSL
+void check_ssl_client_reconnect() {
+  asio::io_context context;
+  asio::ssl::context server_ssl(asio::ssl::context::sslv23);
+  server_ssl.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::single_dh_use);
+  server_ssl.set_password_callback([](std::size_t, asio::ssl::context_base::password_purpose) { return "test"; });
+  server_ssl.use_certificate_chain_file(OPENSSL_PEM_PATH "server.pem");
+  server_ssl.use_private_key_file(OPENSSL_PEM_PATH "server.pem", asio::ssl::context::pem);
+  server_ssl.use_tmp_dh_file(OPENSSL_PEM_PATH "dh4096.pem");
+
+  asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
+  const auto port = probe.local_endpoint().port();
+  probe.close();
+
+  asio_net::tcp_config config;
+  config.auto_pack = true;
+  asio_net::tcp_server_ssl server(context, port, server_ssl, config);
+  server.on_session = [](std::weak_ptr<asio_net::tcp_session_ssl> ws) {
+    auto session = ws.lock();
+    ASSERT(session);
+    session->on_data = [ws](std::string data) {
+      auto s = ws.lock();
+      ASSERT(s);
+      ASSERT(s->send(std::move(data)));
+    };
+  };
+  server.on_handshake_error = [](std::error_code ec) { ASSERT(!ec); };
+  server.start();
+
+  asio::ssl::context client_ssl(asio::ssl::context::sslv23);
+  client_ssl.load_verify_file(OPENSSL_PEM_PATH "ca.pem");
+  auto client = std::make_unique<asio_net::tcp_client_ssl>(context, client_ssl, config);
+  int opens = 0;
+  int echoed = 0;
+  client->set_reconnect(1);
+  client->on_open = [&] {
+    ++opens;
+    ASSERT(client->send(opens == 1 ? "first" : "second"));
+  };
+  client->on_open_failed = [](std::error_code ec) { ASSERT(!ec); };
+  client->on_data = [&](std::string data) {
+    ++echoed;
+    if (echoed == 1) {
+      ASSERT(data == "first");
+      client->close(true);
+    } else {
+      ASSERT(data == "second");
+      client.reset();
+      context.stop();
+    }
+  };
+  client->open("127.0.0.1", port);
+  context.run_for(std::chrono::seconds(5));
+  ASSERT(opens == 2);
+  ASSERT(echoed == 2);
+  ASSERT(!client);
+}
+#endif
+
 int main() {
   check_destroy_client(false, false);
   check_destroy_client(true, false);
@@ -151,6 +210,9 @@ int main() {
   check_destroy_client_in_on_data(false);
   check_destroy_client_in_on_data(true);
   check_session_outlives_server();
+#ifdef ASIO_NET_ENABLE_SSL
+  check_ssl_client_reconnect();
+#endif
   {
     asio::io_context context;
     auto client = std::make_unique<asio_net::tcp_client>(context);

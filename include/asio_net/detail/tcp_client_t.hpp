@@ -10,12 +10,28 @@ template <socket_type T>
 class tcp_client_t : public tcp_channel_t<T> {
  public:
   explicit tcp_client_t(asio::io_context& io_context, tcp_config config = {})
-      : tcp_channel_t<T>(socket_, config), io_context_(io_context), socket_(io_context) {}
+      : tcp_channel_t<T>(socket_, config),
+        io_context_(io_context),
+#ifdef ASIO_NET_ENABLE_SSL
+        ssl_context_{},
+#endif
+        socket_(io_context) {}
 
 #ifdef ASIO_NET_ENABLE_SSL
   explicit tcp_client_t(asio::io_context& io_context, asio::ssl::context& ssl_context, tcp_config config = {})
-      : tcp_channel_t<T>(socket_, config), io_context_(io_context), socket_(io_context, ssl_context) {}
+      : tcp_channel_t<T>(config),
+        io_context_(io_context),
+        ssl_context_(ssl_context),
+        socket_(std::make_shared<typename socket_impl<T>::socket>(io_context, ssl_context)) {
+    this->set_socket(*socket_, socket_);
+  }
 #endif
+
+  ~tcp_client_t() {
+    this->is_alive_.reset();
+    if (reconnect_timer_) reconnect_timer_->cancel();
+    this->close_socket();
+  }
 
   /**
    * connect to server
@@ -93,6 +109,22 @@ class tcp_client_t : public tcp_channel_t<T> {
     return generation == open_generation_;
   }
 
+#ifdef ASIO_NET_ENABLE_SSL
+  template <socket_type U = T, typename std::enable_if<U == socket_type::ssl, int>::type = 0>
+  void reset_ssl_socket() {
+    if (!need_reset_ssl_) return;
+    need_reset_ssl_ = false;
+    this->close_socket();
+    socket_ = std::make_shared<typename socket_impl<T>::socket>(io_context_, ssl_context_);
+    this->set_socket(*socket_, socket_);
+  }
+
+  template <socket_type U = T, typename std::enable_if<U != socket_type::ssl, int>::type = 0>
+  void reset_ssl_socket() {}
+#else
+  void reset_ssl_socket() {}
+#endif
+
   void do_open(const std::string& host, uint16_t port, uint32_t generation) {
     static_assert(T == socket_type::normal || T == socket_type::ssl, "");
     auto resolver = std::make_unique<typename socket_impl<T>::resolver>(io_context_);
@@ -103,9 +135,12 @@ class tcp_client_t : public tcp_channel_t<T> {
                         if (alive.expired()) return;
                         if (!is_current_open(generation)) return;
                         if (!ec) {
+                          reset_ssl_socket();
                           asio::async_connect(
                               tcp_channel_t<T>::get_socket(), endpoints,
-                              [this, alive = std::move(alive), generation](const std::error_code& ec, const typename socket_impl<T>::endpoint&) {
+                              [this, alive = std::move(alive), socket_keeper = this->socket_keeper(), generation](
+                                  const std::error_code& ec, const typename socket_impl<T>::endpoint&) {
+                                (void)socket_keeper;
                                 if (alive.expired()) return;
                                 if (!is_current_open(generation)) return;
                                 async_connect_handler<T>(ec, generation);
@@ -143,7 +178,13 @@ class tcp_client_t : public tcp_channel_t<T> {
 
  private:
   asio::io_context& io_context_;
+#ifdef ASIO_NET_ENABLE_SSL
+  typename std::conditional<T == socket_type::ssl, asio::ssl::context&, uint8_t>::type ssl_context_;
+  typename std::conditional<T == socket_type::ssl, std::shared_ptr<typename socket_impl<T>::socket>, typename socket_impl<T>::socket>::type socket_;
+  bool need_reset_ssl_ = false;
+#else
   typename socket_impl<T>::socket socket_;
+#endif
   std::unique_ptr<asio::steady_timer> reconnect_timer_;
   uint32_t reconnect_ms_ = 0;
   uint32_t open_generation_ = 0;
@@ -218,32 +259,36 @@ inline void tcp_client_t<socket_type::ssl>::async_connect_handler<socket_type::s
   if (!is_current_open(generation)) return;
   if (!ec) {
     this->init_socket();
-    socket_.async_handshake(asio::ssl::stream_base::client, [this, alive, generation](const std::error_code& error) {
-      if (alive.expired()) return;
-      if (!is_current_open(generation)) return;
-      if (!error) {
-        tcp_channel_t<socket_type::ssl>::on_close = [this, alive] {
-          if (!is_open) return;
-          is_open = false;
-          auto callback = detail::hold_callback(tcp_client_t::on_close);
-          if (callback) callback();
-          if (!alive.expired()) check_reconnect();
-        };
-        is_open = true;
-        auto callback = detail::hold_callback(on_open);
-        if (callback) callback();
-        if (alive.expired() || !is_current_open(generation) || !is_open) return;
-        if (reconnect_timer_) {
-          reconnect_timer_->cancel();
-        }
-        this->do_read_start();
-      } else {
-        auto callback = detail::hold_callback(on_open_failed);
-        if (callback) callback(error);
-        if (alive.expired() || !is_current_open(generation)) return;
-        check_reconnect();
-      }
-    });
+    need_reset_ssl_ = true;
+    socket_->async_handshake(
+        asio::ssl::stream_base::client, [this, alive, socket_keeper = this->socket_keeper(), generation](const std::error_code& error) {
+          (void)socket_keeper;
+          if (alive.expired()) return;
+          if (!is_current_open(generation)) return;
+          if (!error) {
+            tcp_channel_t<socket_type::ssl>::on_close = [this, alive] {
+              if (!is_open) return;
+              is_open = false;
+              auto callback = detail::hold_callback(tcp_client_t::on_close);
+              if (callback) callback();
+              if (!alive.expired()) check_reconnect();
+            };
+            is_open = true;
+            auto callback = detail::hold_callback(on_open);
+            if (callback) callback();
+            if (alive.expired() || !is_current_open(generation) || !is_open) return;
+            if (reconnect_timer_) {
+              reconnect_timer_->cancel();
+            }
+            this->do_read_start();
+          } else {
+            tcp_channel_t<socket_type::ssl>::close_socket();
+            auto callback = detail::hold_callback(on_open_failed);
+            if (callback) callback(error);
+            if (alive.expired() || !is_current_open(generation)) return;
+            check_reconnect();
+          }
+        });
   } else {
     auto callback = detail::hold_callback(on_open_failed);
     if (callback) callback(ec);

@@ -19,7 +19,7 @@ namespace detail {
 template <socket_type T>
 class tcp_channel_t : private noncopyable {
  public:
-  tcp_channel_t(typename socket_impl<T>::socket& socket, tcp_config config) : socket_(socket), config_(config) {
+  tcp_channel_t(typename socket_impl<T>::socket& socket, tcp_config config) : socket_(&socket), config_(config) {
     config_.init();
     ASIO_NET_LOGD("tcp_channel: %p", this);
   }
@@ -29,6 +29,20 @@ class tcp_channel_t : private noncopyable {
   }
 
  protected:
+  explicit tcp_channel_t(tcp_config config) : config_(config) {
+    config_.init();
+    ASIO_NET_LOGD("tcp_channel: %p", this);
+  }
+
+  void set_socket(typename socket_impl<T>::socket& socket, std::shared_ptr<void> keeper = nullptr) {
+    socket_ = &socket;
+    socket_keeper_ = std::move(keeper);
+  }
+
+  std::shared_ptr<void> socket_keeper() const {
+    return socket_keeper_;
+  }
+
   void init_socket() {
     if (config_.socket_send_buffer_size != UINT32_MAX) {
       asio::socket_base::send_buffer_size option(config_.socket_send_buffer_size);
@@ -41,10 +55,11 @@ class tcp_channel_t : private noncopyable {
   }
 
   inline auto& get_socket() const {
-    return socket_.lowest_layer();
+    return socket_->lowest_layer();
   }
 
   inline void close_socket() const {
+    if (!socket_) return;
     asio::error_code ec;
     get_socket().close(ec);
   }
@@ -76,11 +91,11 @@ class tcp_channel_t : private noncopyable {
   }
 
   typename socket_impl<T>::endpoint local_endpoint() {
-    return socket_.local_endpoint();
+    return get_socket().local_endpoint();
   }
 
   typename socket_impl<T>::endpoint remote_endpoint() {
-    return socket_.remote_endpoint();
+    return get_socket().remote_endpoint();
   }
 
  protected:
@@ -100,9 +115,10 @@ class tcp_channel_t : private noncopyable {
   void do_read_header(std::shared_ptr<tcp_channel_t> self, std::shared_ptr<detail::message> read_msg) {
     const auto buffer = asio::buffer(&read_msg->length, sizeof(read_msg->length));
     asio::async_read(
-        socket_, buffer,
-        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
-            const std::error_code& ec, std::size_t size) mutable {
+        *socket_, buffer,
+        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_),
+         socket_keeper = socket_keeper_](const std::error_code& ec, std::size_t size) mutable {
+          (void)socket_keeper;
           if (alive.expired()) return;
 
           if (ec == asio::error::eof || ec == asio::error::connection_reset) {
@@ -127,9 +143,10 @@ class tcp_channel_t : private noncopyable {
     read_msg->body.resize(read_msg->length);
     const auto buffer = asio::buffer(read_msg->body);
     asio::async_read(
-        socket_, buffer,
-        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
-            const std::error_code& ec, std::size_t size) mutable {
+        *socket_, buffer,
+        [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_),
+         socket_keeper = socket_keeper_](const std::error_code& ec, std::size_t size) mutable {
+          (void)socket_keeper;
           if (alive.expired()) return;
 
           if (ec == asio::error::eof || ec == asio::error::connection_reset) {
@@ -151,8 +168,9 @@ class tcp_channel_t : private noncopyable {
 
   void do_read_data(std::shared_ptr<tcp_channel_t> self, std::shared_ptr<detail::message> read_msg) {
     const auto buffer = asio::buffer(read_msg->body);
-    socket_.async_read_some(buffer, [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_)](
-                                       const std::error_code& ec, std::size_t length) mutable {
+    socket_->async_read_some(buffer, [this, self = std::move(self), read_msg = std::move(read_msg), alive = std::weak_ptr<void>(this->io_alive_),
+                                      socket_keeper = socket_keeper_](const std::error_code& ec, std::size_t length) mutable {
+      (void)socket_keeper;
       if (alive.expired()) return;
       if (!ec) {
         auto callback = detail::hold_callback(on_data);
@@ -181,7 +199,7 @@ class tcp_channel_t : private noncopyable {
     }
 
     auto alive = std::weak_ptr<void>(io_alive_);
-    auto& context = static_cast<asio::io_context&>(socket_.get_executor().context());
+    auto& context = static_cast<asio::io_context&>(socket_->get_executor().context());
     // Queued messages already count toward send_buffer_now_.
     while (!from_queue && send_buffer_now_ > config_.max_send_buffer_size - msg.size()) {
       if (context.stopped() || !context.run_one() || alive.expired() || !is_open()) return false;
@@ -206,27 +224,28 @@ class tcp_channel_t : private noncopyable {
     } else {
       buffer[0] = asio::buffer(keeper->body);
     }
-    asio::async_write(
-        socket_, buffer, [this, keeper = std::move(keeper), alive](const std::error_code& ec, std::size_t /*length*/) {
-          if (alive.expired()) return;
-          if (send_buffer_now_ >= keeper->body.size()) {
-            send_buffer_now_ -= keeper->body.size();
-          } else {
-            send_buffer_now_ = 0;
-          }
-          if (ec) {
-            do_close();
-            return;
-          }
+    asio::async_write(*socket_, buffer,
+                      [this, keeper = std::move(keeper), alive, socket_keeper = socket_keeper_](const std::error_code& ec, std::size_t /*length*/) {
+                        (void)socket_keeper;
+                        if (alive.expired()) return;
+                        if (send_buffer_now_ >= keeper->body.size()) {
+                          send_buffer_now_ -= keeper->body.size();
+                        } else {
+                          send_buffer_now_ = 0;
+                        }
+                        if (ec) {
+                          do_close();
+                          return;
+                        }
 
-          if (!write_msg_queue_.empty()) {
-            asio::post(socket_.get_executor(), [this, msg = std::move(write_msg_queue_.front()), alive]() mutable {
-              if (alive.expired()) return;
-              do_write(std::move(msg), true);
-            });
-            write_msg_queue_.pop_front();
-          }
-        });
+                        if (!write_msg_queue_.empty()) {
+                          asio::post(socket_->get_executor(), [this, msg = std::move(write_msg_queue_.front()), alive]() mutable {
+                            if (alive.expired()) return;
+                            do_write(std::move(msg), true);
+                          });
+                          write_msg_queue_.pop_front();
+                        }
+                      });
     return true;
   }
 
@@ -258,7 +277,8 @@ class tcp_channel_t : private noncopyable {
   std::shared_ptr<void> is_alive_ = std::make_shared<uint8_t>();
 
  private:
-  typename socket_impl<T>::socket& socket_;
+  typename socket_impl<T>::socket* socket_ = nullptr;
+  std::shared_ptr<void> socket_keeper_;
   tcp_config config_;
   std::shared_ptr<void> io_alive_ = std::make_shared<uint8_t>();
   size_t send_buffer_now_ = 0;

@@ -26,11 +26,9 @@ class tcp_session_t : public tcp_channel_t<T>, public std::enable_shared_from_th
 
 #ifdef ASIO_NET_ENABLE_SSL
   void async_handshake(std::function<void(std::error_code)> handle) {
-    socket_.async_handshake(asio::ssl::stream_base::server, [this, handle = std::move(handle)](const std::error_code& error) {
+    auto self = this->shared_from_this();
+    socket_.async_handshake(asio::ssl::stream_base::server, [self = std::move(self), handle = std::move(handle)](const std::error_code& error) {
       handle(error);
-      if (!error) {
-        this->start();
-      }
     });
   }
 #endif
@@ -54,7 +52,10 @@ class tcp_server_t {
 
 #ifdef ASIO_NET_ENABLE_SSL
   tcp_server_t(asio::io_context& io_context, uint16_t port, asio::ssl::context& ssl_context, tcp_config config = {})
-      : io_context_(io_context), ssl_context_(ssl_context), acceptor_(io_context, endpoint(asio::ip::tcp::v4(), port)), config_(config) {
+      : io_context_(io_context),
+        ssl_context_(ssl_context),
+        acceptor_(io_context, endpoint(config.enable_ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), port)),
+        config_(config) {
     config_.init();
   }
 #endif
@@ -155,9 +156,12 @@ inline void tcp_server_t<socket_type::ssl>::do_accept<socket_type::ssl>() {
       session->async_handshake([this, alive, session](const std::error_code& error) {
         if (alive.expired()) return;
         if (!error) {
-          if (on_session) on_session(session);
+          session->start();
+          auto callback = detail::hold_callback(on_session);
+          if (callback) callback(session);
         } else {
-          if (on_handshake_error) on_handshake_error(error);
+          auto callback = detail::hold_callback(on_handshake_error);
+          if (callback) callback(error);
         }
       });
       do_accept<socket_type::ssl>();
