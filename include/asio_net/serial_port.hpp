@@ -129,8 +129,6 @@ class serial_port : detail::noncopyable {
           do_write(std::move(msg), true);
         });
         write_msg_queue_.pop_front();
-      } else {
-        write_msg_queue_.shrink_to_fit();
       }
     });
   }

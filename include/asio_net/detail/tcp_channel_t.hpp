@@ -1,9 +1,9 @@
 #pragma once
 
+#include <array>
 #include <deque>
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include "../config.hpp"
 #include "asio.hpp"
@@ -199,11 +199,13 @@ class tcp_channel_t : private noncopyable {
     }
 
     auto keeper = std::make_unique<detail::message>(std::move(msg));
-    std::vector<asio::const_buffer> buffer;
+    std::array<asio::const_buffer, 2> buffer{};
     if (config_.auto_pack) {
-      buffer.emplace_back(&keeper->length, sizeof(keeper->length));
+      buffer[0] = asio::buffer(&keeper->length, sizeof(keeper->length));
+      buffer[1] = asio::buffer(keeper->body);
+    } else {
+      buffer[0] = asio::buffer(keeper->body);
     }
-    buffer.emplace_back(asio::buffer(keeper->body));
     asio::async_write(
         socket_, buffer,
         [this, keeper = std::move(keeper), alive = std::weak_ptr<void>(this->is_alive_)](const std::error_code& ec, std::size_t /*length*/) {
@@ -224,8 +226,6 @@ class tcp_channel_t : private noncopyable {
               do_write(std::move(msg), true);
             });
             write_msg_queue_.pop_front();
-          } else {
-            write_msg_queue_.shrink_to_fit();
           }
         });
     return true;
