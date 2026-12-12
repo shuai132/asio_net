@@ -8,6 +8,7 @@
 #include "asio_net/detail/log.h"
 #include "asio_net/detail/message.hpp"
 #include "config.hpp"
+#include "detail/callback.hpp"
 #include "detail/noncopyable.hpp"
 
 namespace asio_net {
@@ -78,28 +79,47 @@ class serial_port : detail::noncopyable {
 
  private:
   void try_open() {
-    if (on_try_open) on_try_open();
+    auto alive = std::weak_ptr<void>(is_alive_);
+    {
+      auto callback = detail::hold_callback(on_try_open);
+      if (callback) callback();
+    }
+    if (alive.expired()) return;
+    bool opened = false;
     try {
       serial_.open(config_.device);
-      if (on_open) on_open();
-      read_msg_.resize(config_.max_recv_buffer_size);
-      do_read_data();
+      opened = true;
+      {
+        auto callback = detail::hold_callback(on_open);
+        if (callback) callback();
+      }
+      if (alive.expired()) return;
+      do_read_data(std::make_unique<std::string>(config_.max_recv_buffer_size, '\0'));
     } catch (const std::system_error& e) {
-      if (on_open_failed) on_open_failed(e.code());
-      check_reconnect();
+      if (opened && serial_.is_open()) {
+        asio::error_code ec;
+        serial_.close(ec);
+      }
+      auto callback = detail::hold_callback(on_open_failed);
+      if (callback) callback(e.code());
+      if (!alive.expired()) check_reconnect();
     }
   }
 
   void do_write(std::string msg, bool from_queue) {
-    if (msg.size() > config_.max_send_buffer_size) {
-      ASIO_NET_LOGE("msg size=%zu > max_send_buffer_size=%u", msg.size(), config_.max_send_buffer_size);
-      do_close();
-    }
-
-    // block wait send_buffer idle
-    while (msg.size() + send_buffer_now_ > config_.max_send_buffer_size) {
+    if (!is_open() || msg.empty()) return;
+    auto alive = std::weak_ptr<void>(is_alive_);
+    for (;;) {
+      // run_one() may dispatch a callback that changes the limit.
+      const auto limit = config_.max_send_buffer_size;
+      if (msg.size() > limit) {
+        ASIO_NET_LOGE("msg size=%zu > max_send_buffer_size=%u", msg.size(), limit);
+        do_close();
+        return;
+      }
+      if (from_queue || send_buffer_now_ <= limit - msg.size()) break;
       ASIO_NET_LOGV("block wait send_buffer idle");
-      io_context_.run_one();
+      if (io_context_.stopped() || !io_context_.run_one() || alive.expired() || !is_open()) return;
     }
 
     // queue for asio::async_write
@@ -115,12 +135,12 @@ class serial_port : detail::noncopyable {
 
     auto keeper = std::make_unique<detail::message>(std::move(msg));
     auto buffer = asio::buffer(keeper->body);
-    auto alive = std::weak_ptr<void>(is_alive_);
     asio::async_write(serial_, buffer, [this, keeper = std::move(keeper), alive](const std::error_code& ec, std::size_t /*length*/) {
       if (alive.expired()) return;
       send_buffer_now_ -= (uint32_t)keeper->body.size();
       if (ec) {
         do_close();
+        return;
       }
 
       if (!write_msg_queue_.empty()) {
@@ -134,6 +154,8 @@ class serial_port : detail::noncopyable {
   }
 
   void do_close() {
+    // Invalidate pending operations before a callback can reopen the port.
+    is_alive_ = std::make_shared<uint8_t>();
     reset_data();
     check_reconnect();
 
@@ -143,24 +165,25 @@ class serial_port : detail::noncopyable {
     if (ec) {
       ASIO_NET_LOGE("do_close: %s", ec.message().c_str());
     }
-    if (on_close) on_close();
+    auto callback = detail::hold_callback(on_close);
+    if (callback) callback();
   }
 
   void reset_data() {
-    read_msg_.clear();
-    read_msg_.shrink_to_fit();
     send_buffer_now_ = 0;
     write_msg_queue_.clear();
     write_msg_queue_.shrink_to_fit();
   }
 
-  void do_read_data() {
+  void do_read_data(std::unique_ptr<std::string> data) {
+    auto buffer = asio::buffer(*data);
     auto alive = std::weak_ptr<void>(is_alive_);
-    serial_.async_read_some(asio::buffer(read_msg_), [this, alive](const std::error_code& ec, std::size_t length) mutable {
+    serial_.async_read_some(buffer, [this, alive, data = std::move(data)](const std::error_code& ec, std::size_t length) mutable {
       if (alive.expired()) return;
       if (!ec) {
-        if (on_data) on_data(std::string(read_msg_.data(), length));
-        do_read_data();
+        auto callback = detail::hold_callback(on_data);
+        if (callback) callback(std::string(data->data(), length));
+        if (!alive.expired()) do_read_data(std::move(data));
       } else {
         do_close();
       }
@@ -173,7 +196,7 @@ class serial_port : detail::noncopyable {
       auto alive = std::weak_ptr<void>(is_alive_);
       reconnect_timer_->async_wait([this, alive](std::error_code ec) {
         if (alive.expired()) return;
-        if (!ec) {
+        if (!ec && !is_open()) {
           try_open();
         }
       });
@@ -193,7 +216,6 @@ class serial_port : detail::noncopyable {
   asio::serial_port serial_;
   serial_config config_;
 
-  std::string read_msg_;
   uint32_t send_buffer_now_ = 0;
   std::deque<std::string> write_msg_queue_;
 
