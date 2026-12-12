@@ -76,5 +76,23 @@ int main(int argc, char** argv) {
   ASSERT(!timed_out);
   ASSERT(test_count_received == test_count_max);
   ASSERT(send_completed_count == test_count_max);
+
+  // Zero-byte datagram must not stop receiving, and destroying server in on_data must be safe.
+  {
+    asio::io_context ctx;
+    auto srv = std::make_unique<udp_server>(ctx, static_cast<short>(PORT + 1));
+    udp_client cli(ctx);
+    const udp_client::endpoint ep(asio::ip::address_v4::loopback(), PORT + 1);
+    std::string got;
+    srv->on_data = [&](uint8_t* data, size_t size, const udp_server::endpoint&) {
+      got.assign(reinterpret_cast<char*>(data), size);
+      srv.reset();
+    };
+    cli.send_to("", ep);
+    cli.send_to("after-empty", ep);
+    ctx.run_for(std::chrono::seconds(2));
+    ASSERT(!srv);
+    ASSERT(got == "after-empty");
+  }
   return EXIT_SUCCESS;
 }

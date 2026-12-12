@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "asio.hpp"
+#include "callback.hpp"
 #include "log.h"
 #include "noncopyable.hpp"
 
@@ -53,11 +54,17 @@ class udp_server_t : private noncopyable {
     auto alive = std::weak_ptr<void>(is_alive_);
     socket_.async_receive_from(asio::buffer((void*)data_.data(), max_length_), from_endpoint_, [this, alive](const std::error_code& ec, size_t length) {
       if (alive.expired()) return;
-      if (!ec && length > 0) {
-        if (on_data) on_data((uint8_t*)data_.data(), length, from_endpoint_);
-        do_receive();
+      if (!ec) {
+        if (length > 0) {
+          auto callback = detail::hold_callback(on_data);
+          if (callback) callback((uint8_t*)data_.data(), length, from_endpoint_);
+        }
+        if (!alive.expired()) do_receive();
       } else {
         ASIO_NET_LOGD("udp_server error: %s", ec.message().c_str());
+        if ((ec == asio::error::connection_reset || ec == asio::error::message_size) && socket_.is_open()) {
+          do_receive();
+        }
       }
     });
   }

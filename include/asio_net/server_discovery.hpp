@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "asio.hpp"
+#include "detail/callback.hpp"
 #include "detail/log.h"
 
 namespace asio_net {
@@ -45,6 +46,8 @@ class receiver {
       do_receive();
     } catch (const std::exception& e) {
       ASIO_NET_LOGE("receive: init err: %s", e.what());
+      asio::error_code ec;
+      socket_.close(ec);
       auto timer = std::make_shared<asio::steady_timer>(socket_.get_executor());
       timer->expires_after(std::chrono::seconds(1));
       auto timer_p = timer.get();
@@ -77,11 +80,15 @@ class receiver {
           msgs.emplace_back(begin, it);
         }
         if (msgs.size() == 3 && msgs[0] == "discovery") {
-          service_found_handle_(std::move(msgs[1]), std::move(msgs[2]));
+          auto callback = detail::hold_callback(service_found_handle_);
+          if (callback) callback(std::move(msgs[1]), std::move(msgs[2]));
         }
-        do_receive();
+        if (!alive.expired()) do_receive();
       } else {
         ASIO_NET_LOGD("server_discovery: receive: %s", ec.message().c_str());
+        if ((ec == asio::error::connection_reset || ec == asio::error::message_size) && socket_.is_open()) {
+          do_receive();
+        }
       }
     });
   }
