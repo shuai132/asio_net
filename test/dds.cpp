@@ -21,6 +21,7 @@ static bool run_once = false;
 
 static std::atomic_bool received_flag[3]{};
 static std::atomic_int received_all_cnt{0};
+static std::atomic_int ready_clients{0};
 
 static void init_server() {
   std::thread([] {
@@ -66,8 +67,6 @@ static void init_client() {
 #endif
       // ensure open for unittest
       client.set_reconnect(0);
-      client.wait_open();
-
       client.subscribe("topic_all", [i](const std::string& data) {
         LOG("client_%d: topic:%s, data:%s", i, "topic_all", data.c_str());
         ++received_all_cnt;
@@ -79,6 +78,8 @@ static void init_client() {
         ASSERT(!received_flag[i]);
         received_flag[i] = true;
       });
+      client.wait_open();
+      ++ready_clients;
       client.run();
     }).detach();
   }
@@ -206,6 +207,9 @@ int main(int argc, char* argv[]) {
   // ensure open for unittest
   client.set_reconnect(0);
   client.wait_open();
+  while (ready_clients < 3) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
 
   std::function<void()> time_task;
   asio::steady_timer timer(context);

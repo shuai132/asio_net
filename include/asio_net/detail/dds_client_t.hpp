@@ -134,7 +134,7 @@ class dds_client_t {
 
   void wait_open() {
     while (!is_open) {
-      io_context_.run_one();
+      if (io_context_.stopped() || !io_context_.run_one()) break;
     }
   }
 
@@ -153,19 +153,21 @@ class dds_client_t {
         dispatch_publish(msg);
       });
       update_topic_list();
-      if (on_open) on_open();
       is_open = true;
+      auto callback = detail::hold_callback(on_open);
+      if (callback) callback();
     };
     client_.on_close = [this] {
-      if (on_close) on_close();
       is_open = false;
+      auto callback = detail::hold_callback(on_close);
+      if (callback) callback();
     };
   }
 
   void dispatch_publish(const dds::Msg& msg) {
     auto it = topic_handles_map_.find(msg.topic);
     if (it != topic_handles_map_.cend()) {
-      auto& handles = it->second;
+      auto handles = it->second;
       for (const auto& handle : handles) {
         (*handle)(msg.data);
       }

@@ -4,6 +4,8 @@
 #include <memory>
 #include <string>
 
+#include "asio_net/dds_client.hpp"
+#include "asio_net/dds_server.hpp"
 #include "asio_net/rpc_client.hpp"
 #include "asio_net/rpc_server.hpp"
 #include "asio_net/tcp_client.hpp"
@@ -172,6 +174,62 @@ void check_destroy_rpc_client_in_on_close() {
   ASSERT(!client);
 }
 
+void check_dds_lifecycle_and_unsubscribe() {
+  asio::io_context context;
+  {
+    asio_net::dds_client stopped_client(context);
+    context.stop();
+    stopped_client.wait_open();
+    ASSERT(!stopped_client.is_open);
+    context.restart();
+  }
+
+  asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
+  const auto port = probe.local_endpoint().port();
+  probe.close();
+  auto server = std::make_unique<asio_net::dds_server>(context, port);
+  server->start(false);
+
+  asio_net::dds_client sub(context);
+  asio_net::dds_client pub(context);
+  bool saw_open_true = false;
+  bool saw_close_false = false;
+  int received = 0;
+  uintptr_t sub_id = 0;
+  sub.on_open = [&] { saw_open_true = sub.is_open; };
+  sub.on_close = [&] { saw_close_false = !sub.is_open; };
+  sub_id = sub.subscribe("t", [&](const std::string& v) {
+    ASSERT(v == "first");
+    ++received;
+    ASSERT(sub.unsubscribe(sub_id));
+  });
+  sub.open("127.0.0.1", port);
+  sub.wait_open();
+  ASSERT(saw_open_true);
+  pub.open("127.0.0.1", port);
+  pub.wait_open();
+
+  // Publish once (subscriber self-unsubscribes), then publish again.
+  pub.publish("t", std::string("first"));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (received < 1 && std::chrono::steady_clock::now() < deadline) {
+    if (context.run_one_until(deadline) == 0) break;
+  }
+  ASSERT(received == 1);
+  context.run_for(std::chrono::milliseconds(20));
+  pub.publish("t", std::string("second"));
+  context.run_for(std::chrono::milliseconds(20));
+  ASSERT(received == 1);
+
+  // Destroying dds_server before clients disconnect must not crash.
+  server.reset();
+  sub.close();
+  pub.close();
+  ASSERT(saw_close_false);
+  // Drain server-side session EOF/on_close callbacks after server destruction.
+  context.run_for(std::chrono::milliseconds(20));
+}
+
 void check_destroy_rpc_server_in_on_session() {
   asio::io_context context;
   asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
@@ -264,6 +322,7 @@ int main() {
   check_session_outlives_server();
   check_destroy_rpc_client_in_on_close();
   check_destroy_rpc_server_in_on_session();
+  check_dds_lifecycle_and_unsubscribe();
 #ifdef ASIO_NET_ENABLE_SSL
   check_ssl_client_reconnect();
 #endif
