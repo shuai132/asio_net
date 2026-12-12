@@ -73,14 +73,17 @@ class rpc_client_t : noncopyable {
 
       session->on_close = [this] {
         client_->on_data = nullptr;
-        if (on_close) on_close();
+        auto callback = detail::hold_callback(on_close);
+        if (callback) callback();
       };
 
-      if (on_open) on_open(session->rpc);
+      auto callback = detail::hold_callback(on_open);
+      if (callback) callback(session->rpc);
     };
 
     client_->on_open_failed = [this](const std::error_code& ec) {
-      if (on_open_failed) on_open_failed(ec);
+      auto callback = detail::hold_callback(on_open_failed);
+      if (callback) callback(ec);
     };
   }
 

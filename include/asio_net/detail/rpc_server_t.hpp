@@ -42,13 +42,15 @@ class rpc_server_t : noncopyable {
     server_.on_session = [this](std::weak_ptr<detail::tcp_session_t<T>> ws) {
       auto session = std::make_shared<rpc_session_t<T>>(io_context_, rpc_config_);
       if (!session->init(std::move(ws))) return;
-      if (on_session) {
-        on_session(session);
+      auto callback = detail::hold_callback(on_session);
+      if (callback) {
+        callback(session);
       }
     };
 #ifdef ASIO_NET_ENABLE_SSL
     server_.on_handshake_error = [this](std::error_code ec) {
-      if (on_handshake_error) on_handshake_error(ec);
+      auto callback = detail::hold_callback(on_handshake_error);
+      if (callback) callback(ec);
     };
 #endif
   }

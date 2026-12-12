@@ -14,7 +14,7 @@ namespace detail {
 template <socket_type T>
 class rpc_session_t : noncopyable, public std::enable_shared_from_this<rpc_session_t<T>> {
  public:
-  explicit rpc_session_t(asio::io_context& io_context, rpc_config& rpc_config) : io_context_(io_context), rpc_config_(rpc_config) {
+  explicit rpc_session_t(asio::io_context& io_context, const rpc_config& rpc_config) : io_context_(io_context), rpc_config_(rpc_config) {
     ASIO_NET_LOGD("rpc_session: %p", this);
   }
 
@@ -76,6 +76,10 @@ class rpc_session_t : noncopyable, public std::enable_shared_from_this<rpc_sessi
     auto oc = tcp_session->on_close;
     // bind rpc_session lifecycle to tcp_session and end with on_close
     tcp_session->on_close = [this, rpc_session = this->shared_from_this(), oc = std::move(oc)]() mutable {
+      // clear tcp_session->on_close first, before callbacks can reopen or destroy tcp_session
+      if (auto tcp_session = tcp_session_.lock()) {
+        tcp_session->on_close = nullptr;
+      }
       if (oc) oc();
 
       rpc->set_ready(false);
@@ -87,10 +91,6 @@ class rpc_session_t : noncopyable, public std::enable_shared_from_this<rpc_sessi
       }
       // post delay destroy rpc_session, ensure rpc.rsp() callback finish
       asio::post(io_context_, [rpc_session = std::move(rpc_session)] {});
-      // clear tcp_session->on_close, avoid called more than once by close api
-      if (auto tcp_session = tcp_session_.lock()) {
-        tcp_session->on_close = nullptr;
-      }
     };
 
     assert(tcp_session->on_data == nullptr);  // ensure it's empty
@@ -159,7 +159,7 @@ class rpc_session_t : noncopyable, public std::enable_shared_from_this<rpc_sessi
 
  private:
   asio::io_context& io_context_;
-  rpc_config& rpc_config_;
+  rpc_config rpc_config_;
   std::weak_ptr<detail::tcp_channel_t<T>> tcp_session_;
   std::unique_ptr<asio::steady_timer> ping_timer_;
 };

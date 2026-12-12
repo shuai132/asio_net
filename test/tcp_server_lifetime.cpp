@@ -4,6 +4,8 @@
 #include <memory>
 #include <string>
 
+#include "asio_net/rpc_client.hpp"
+#include "asio_net/rpc_server.hpp"
 #include "asio_net/tcp_client.hpp"
 #include "asio_net/tcp_server.hpp"
 #include "assert_def.h"
@@ -144,6 +146,56 @@ void check_session_outlives_server() {
   ASSERT(live_session.expired());
 }
 
+void check_destroy_rpc_client_in_on_close() {
+  asio::io_context context;
+  asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
+  const auto port = probe.local_endpoint().port();
+  probe.close();
+  asio_net::rpc_server server(context, port);
+  server.on_session = [](std::weak_ptr<asio_net::rpc_session> ws) {
+    auto s = ws.lock();
+    ASSERT(s);
+    s->close();
+  };
+  server.start();
+
+  auto client = std::make_unique<asio_net::rpc_client>(context);
+  bool closed = false;
+  client->on_close = [&] {
+    closed = true;
+    client.reset();
+    context.stop();
+  };
+  client->open("127.0.0.1", port);
+  context.run_for(std::chrono::seconds(5));
+  ASSERT(closed);
+  ASSERT(!client);
+}
+
+void check_destroy_rpc_server_in_on_session() {
+  asio::io_context context;
+  asio::ip::tcp::acceptor probe(context, {asio::ip::address_v4::loopback(), 0});
+  const auto port = probe.local_endpoint().port();
+  probe.close();
+  auto server = std::make_unique<asio_net::rpc_server>(context, port);
+  int calls = 0;
+  server->on_session = [&, seen = 0](std::weak_ptr<asio_net::rpc_session> ws) mutable {
+    auto s = ws.lock();
+    ASSERT(s);
+    s->close();
+    server.reset();
+    calls = ++seen;  // The callable must survive destroying its owner.
+  };
+  server->start();
+
+  asio_net::rpc_client client(context);
+  client.on_close = [&] { context.stop(); };
+  client.open("127.0.0.1", port);
+  context.run_for(std::chrono::seconds(5));
+  ASSERT(!server);
+  ASSERT(calls == 1);
+}
+
 #ifdef ASIO_NET_ENABLE_SSL
 void check_ssl_client_reconnect() {
   asio::io_context context;
@@ -210,6 +262,8 @@ int main() {
   check_destroy_client_in_on_data(false);
   check_destroy_client_in_on_data(true);
   check_session_outlives_server();
+  check_destroy_rpc_client_in_on_close();
+  check_destroy_rpc_server_in_on_session();
 #ifdef ASIO_NET_ENABLE_SSL
   check_ssl_client_reconnect();
 #endif
