@@ -5,8 +5,9 @@
 #include <memory>
 #include <utility>
 
-#include "../config.hpp"
 #include "asio.hpp"
+
+#include "../config.hpp"
 #include "callback.hpp"
 #include "log.h"
 #include "message.hpp"

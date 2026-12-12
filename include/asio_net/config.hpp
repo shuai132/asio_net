@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "asio.hpp"
 #include "rpc_core/rpc.hpp"
 
 namespace asio_net {

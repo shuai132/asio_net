@@ -3,6 +3,8 @@
 #include <utility>
 #include <vector>
 
+#include "asio.hpp"
+
 #include "dds_inner_cmd.hpp"
 #include "dds_type.hpp"
 #include "rpc_server_t.hpp"

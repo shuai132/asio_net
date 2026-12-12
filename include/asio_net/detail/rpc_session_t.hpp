@@ -4,6 +4,8 @@
 #include <memory>
 #include <utility>
 
+#include "asio.hpp"
+
 #include "noncopyable.hpp"
 #include "rpc_core.hpp"
 #include "tcp_channel_t.hpp"

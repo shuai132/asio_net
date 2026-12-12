@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "asio.hpp"
+
 #include "noncopyable.hpp"
 #include "rpc_core.hpp"
 #include "rpc_session_t.hpp"

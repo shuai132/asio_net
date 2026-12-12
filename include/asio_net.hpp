@@ -4,6 +4,7 @@
 #include "asio_net/version.hpp"
 
 // first include
+#include "asio.hpp"
 #include "rpc_core/serialize.hpp"
 
 // server discovery
