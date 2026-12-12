@@ -1,7 +1,7 @@
 #pragma once
 
-#define ASIO_NET_VER_MAJOR 2
-#define ASIO_NET_VER_MINOR 1
+#define ASIO_NET_VER_MAJOR 3
+#define ASIO_NET_VER_MINOR 0
 #define ASIO_NET_VER_PATCH 0
 
 #define ASIO_NET_TO_VERSION(major, minor, patch) (major * 10000 + minor * 100 + patch)
